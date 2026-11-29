@@ -1,0 +1,25 @@
+name: CamLinkPro
+options:
+  bundleIdPrefix: com.camlinkpro
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  CamLinkPro:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: CamLinkPro/Sources
+      - path: CamLinkPro/Assets.xcassets
+    settings:
+      base:
+        INFOPLIST_FILE: CamLinkPro/Info.plist
+        PRODUCT_BUNDLE_IDENTIFIER: com.camlinkpro.ios
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Manual
+        GENERATE_INFOPLIST_FILE: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_BITCODE: NO
