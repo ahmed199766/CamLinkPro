@@ -20,6 +20,7 @@ struct CameraPreviewLayerView: UIViewRepresentable {
 }
 
 struct ContentView: View {
+    @Environment(\.scenePhase) private var scenePhase
     @StateObject private var camera = CameraManager()
     @StateObject private var transport = TransportManager()
 
@@ -51,7 +52,14 @@ struct ContentView: View {
 
                     Spacer()
 
-                    Text("\(camera.width)×\(camera.height) • \(camera.fps)fps")
+                    Text("v\(CamLinkVersion.current)")
+                        .font(.caption2.bold())
+                        .foregroundColor(.white.opacity(0.8))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+
+                    Text("\(camera.width)×\(camera.height) • \(transport.txFps > 0 ? "\(transport.txFps) TX" : "\(camera.fps)fps")")
                         .font(.caption.monospacedDigit().bold())
                         .foregroundColor(.white)
                         .padding(.horizontal, 10)
@@ -101,6 +109,7 @@ struct ContentView: View {
                     // Action Row
                     HStack(spacing: 10) {
                         Button {
+                            camera.stopSession()
                             showQRScanner = true
                         } label: {
                             Label("مسح QR", systemImage: "qrcode.viewfinder")
@@ -164,6 +173,12 @@ struct ContentView: View {
                     .onTapGesture { isDimmed = false }
             }
         }
+        .onChange(of: scenePhase) { phase in
+            if phase == .active {
+                transport.startUsbListener(port: 8844)
+                camera.startSession()
+            }
+        }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             wireCallbacks()
@@ -174,7 +189,9 @@ struct ContentView: View {
             UIApplication.shared.isIdleTimerDisabled = false
             camera.stopSession()
         }
-        .sheet(isPresented: $showQRScanner) {
+        .sheet(isPresented: $showQRScanner, onDismiss: {
+            camera.startSession()
+        }) {
             QRScannerView { host, port in
                 transport.connectWiFi(host: host, port: port)
             }
@@ -231,6 +248,9 @@ struct ContentView: View {
     }
 
     private func wireCallbacks() {
+        camera.onVideoJPEG = { [weak transport] jpeg in
+            transport?.sendVideoJPEG(jpeg)
+        }
         camera.onVideoH264 = { [weak transport] data in
             transport?.sendVideoH264(data)
         }
@@ -241,6 +261,7 @@ struct ContentView: View {
             transport?.sendControl(info)
         }
         transport.onClientReady = { [weak camera, weak transport] in
+            camera?.forceKeyFrame()
             if let info = camera?.buildDeviceInfoPayload() {
                 transport?.sendControl(info)
             }
@@ -248,6 +269,8 @@ struct ContentView: View {
         transport.onCommand = { [weak camera] cmd in
             guard let action = cmd["action"] as? String else { return }
             switch action {
+            case "forceKeyFrame":
+                camera?.forceKeyFrame()
             case "setCamera":
                 if let id = cmd["cameraId"] as? String { camera?.selectLens(idOrKey: id) }
             case "setResolution":

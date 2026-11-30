@@ -1,10 +1,15 @@
 import Foundation
 
+enum CamLinkVersion {
+    static let current = "1.0.1"
+}
+
 enum CamLinkFrameType: UInt8 {
     case control   = 0x01
     case videoH264 = 0x02
     case audioPCM  = 0x03
     case heartbeat = 0x04
+    case videoJPEG = 0x05
 }
 
 struct CamLinkProtocol {

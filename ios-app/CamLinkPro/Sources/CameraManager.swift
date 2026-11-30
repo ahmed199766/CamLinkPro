@@ -1,10 +1,12 @@
 import Foundation
 import AVFoundation
+import CoreImage
+import ImageIO
 import UIKit
 
 struct CameraLensInfo: Identifiable, Hashable {
     let id: String       // AVCaptureDevice.uniqueID
-    let key: String      // ultraWide | wide | telephoto | front | multi
+    let key: String      // ultraWide | wide | telephoto | front | triple | dualWide
     let label: String
     let position: AVCaptureDevice.Position
     let deviceType: AVCaptureDevice.DeviceType
@@ -22,6 +24,7 @@ final class CameraManager: NSObject, ObservableObject {
     @Published var torchEnabled: Bool = false
     @Published var micMuted: Bool = false
 
+    var onVideoJPEG: ((Data) -> Void)?
     var onVideoH264: ((Data) -> Void)?
     var onAudioPCM: ((Data) -> Void)?
     var onDeviceInfoChanged: (([String: Any]) -> Void)?
@@ -34,7 +37,10 @@ final class CameraManager: NSObject, ObservableObject {
     private var currentAudioInput: AVCaptureDeviceInput?
     private let videoOutput = AVCaptureVideoDataOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
-    private let encoder = H264Encoder()
+
+    // Hardware Metal/GPU CIContext for instant, zero-fail JPEG encoding directly from CVPixelBuffer
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private let colorSpace = CGColorSpaceCreateDeviceRGB()
 
     override init() {
         super.init()
@@ -68,8 +74,7 @@ final class CameraManager: NSObject, ObservableObject {
             ))
         }
 
-        // Sort nicely: Ultra-Wide, Wide, Telephoto, Multi, Front
-        let order = ["ultraWide": 0, "wide": 1, "telephoto": 2, "multi": 3, "front": 4]
+        let order = ["ultraWide": 0, "wide": 1, "telephoto": 2, "triple": 3, "dualWide": 4, "frontTrueDepth": 5, "front": 6]
         list.sort { (order[$0.key] ?? 9) < (order[$1.key] ?? 9) }
 
         DispatchQueue.main.async {
@@ -82,24 +87,33 @@ final class CameraManager: NSObject, ObservableObject {
 
     private func describe(device: AVCaptureDevice) -> (String, String) {
         if device.position == .front {
-            return ("front", "أمامية Front")
+            return device.deviceType == .builtInTrueDepthCamera ? ("frontTrueDepth", "أمامية TrueDepth") : ("front", "أمامية Front")
         }
         switch device.deviceType {
         case .builtInUltraWideCamera: return ("ultraWide", "واسعة 0.5x")
         case .builtInWideAngleCamera: return ("wide", "الرئيسية 1x")
         case .builtInTelephotoCamera: return ("telephoto", "زووم Telephoto")
-        case .builtInTripleCamera, .builtInDualWideCamera: return ("multi", "متعددة تلقائي")
+        case .builtInTripleCamera: return ("triple", "ثلاثية تلقائي")
+        case .builtInDualWideCamera: return ("dualWide", "مزدوجة تلقائي")
         default: return ("wide", device.localizedName)
         }
     }
 
+    func forceKeyFrame() {
+        // Direct GPU JPEG frames are all independent keyframes — nothing to wait for!
+    }
+
     func startSession() {
-        sessionQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.configureAudioSession()
-            self.configureCameraLocked(lensId: self.activeLensId, targetW: self.width, targetH: self.height, targetFps: self.fps)
-            if !self.session.isRunning {
-                self.session.startRunning()
+        AVCaptureDevice.requestAccess(for: .video) { [weak self] granted in
+            guard granted, let self = self else { return }
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+            self.discoverAllLenses()
+            self.sessionQueue.async {
+                self.configureAudioSession()
+                self.configureCameraLocked(lensId: self.activeLensId, targetW: self.width, targetH: self.height, targetFps: self.fps)
+                if !self.session.isRunning {
+                    self.session.startRunning()
+                }
             }
         }
     }
@@ -110,7 +124,6 @@ final class CameraManager: NSObject, ObservableObject {
             if self.session.isRunning {
                 self.session.stopRunning()
             }
-            self.encoder.stop()
         }
     }
 
@@ -218,7 +231,6 @@ final class CameraManager: NSObject, ObservableObject {
         session.addInput(input)
         currentVideoInput = input
 
-        // Select highest-quality format matching target resolution & FPS (up to 4K 60fps!)
         var chosenW = targetW
         var chosenH = targetH
         var chosenFps = targetFps
@@ -237,10 +249,9 @@ final class CameraManager: NSObject, ObservableObject {
             } catch {}
         }
 
-        // Video output
         if !session.outputs.contains(videoOutput) {
             videoOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
             ]
             videoOutput.alwaysDiscardsLateVideoFrames = true
             videoOutput.setSampleBufferDelegate(self, queue: videoOutputQueue)
@@ -258,7 +269,6 @@ final class CameraManager: NSObject, ObservableObject {
             }
         }
 
-        // Audio input + output
         if currentAudioInput == nil, let mic = AVCaptureDevice.default(for: .audio),
            let micInput = try? AVCaptureDeviceInput(device: mic), session.canAddInput(micInput) {
             session.addInput(micInput)
@@ -272,11 +282,6 @@ final class CameraManager: NSObject, ObservableObject {
         }
 
         session.commitConfiguration()
-
-        let bitrateMbps = chosenW >= 3840 ? 22 : (chosenW >= 2560 ? 14 : 9)
-        encoder.configure(width: Int32(chosenW), height: Int32(chosenH), fps: Int32(chosenFps), bitrateMbps: bitrateMbps) { [weak self] h264Data in
-            self?.onVideoH264?(h264Data)
-        }
 
         DispatchQueue.main.async {
             self.activeLensId = dev.uniqueID
@@ -312,6 +317,8 @@ final class CameraManager: NSObject, ObservableObject {
     func buildDeviceInfoPayload() -> [String: Any] {
         return [
             "type": "device-info",
+            "appVersion": CamLinkVersion.current,
+            "videoMode": "jpeg",
             "platform": "iOS Native (\(UIDevice.current.model))",
             "activeCameraId": activeLensId,
             "width": width,
@@ -329,7 +336,21 @@ final class CameraManager: NSObject, ObservableObject {
 extension CameraManager: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === videoOutput {
-            encoder.encode(sampleBuffer: sampleBuffer)
+            guard let cb = onVideoJPEG,
+                  let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+
+            autoreleasepool {
+                let ciImg = CIImage(cvPixelBuffer: pixelBuffer)
+                let quality: CGFloat = width >= 3840 ? 0.62 : 0.72
+                let optKey = CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String)
+                if let jpeg = ciContext.jpegRepresentation(
+                    of: ciImg,
+                    colorSpace: colorSpace,
+                    options: [optKey: quality]
+                ) {
+                    cb(jpeg)
+                }
+            }
         } else if output === audioOutput && !micMuted {
             emitAudioPCM(from: sampleBuffer)
         }
