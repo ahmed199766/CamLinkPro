@@ -1,0 +1,72 @@
+name: Build CamLink Pro iOS (.ipa)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    name: Build unsigned IPA for device testing
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate ios-app folder
+        id: find_ios
+        run: |
+          FOUND=$(find . -maxdepth 4 -name 'project.yml' | head -n 1)
+          if [ -z "$FOUND" ]; then
+            echo "ERROR: project.yml not found! Files in repo:"
+            find . -maxdepth 3
+            exit 1
+          fi
+          IOS_DIR=$(dirname "$FOUND")
+          echo "Found iOS project at: $IOS_DIR"
+          echo "dir=$IOS_DIR" >> $GITHUB_OUTPUT
+
+      - name: Check Xcode and iOS SDK
+        run: |
+          xcodebuild -version
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 26 ]]
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate CamLinkPro.xcodeproj
+        working-directory: ${{ steps.find_ios.outputs.dir }}
+        run: xcodegen generate
+
+      - name: Build Release App for iPhone (iphoneos)
+        working-directory: ${{ steps.find_ios.outputs.dir }}
+        run: |
+          xcodebuild \
+            -project CamLinkPro.xcodeproj \
+            -scheme CamLinkPro \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            build
+          test -f build/Build/Products/Release-iphoneos/CamLinkPro.app/PrivacyInfo.xcprivacy
+
+      - name: Package CamLinkPro.ipa
+        working-directory: ${{ steps.find_ios.outputs.dir }}
+        run: |
+          mkdir -p dist/Payload
+          cp -R build/Build/Products/Release-iphoneos/CamLinkPro.app dist/Payload/
+          cd dist
+          zip -qry CamLinkPro.ipa Payload
+          ls -lh CamLinkPro.ipa
+
+      - name: Upload CamLinkPro.ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CamLinkPro-iOS-Unsigned-IPA
+          path: ${{ steps.find_ios.outputs.dir }}/dist/CamLinkPro.ipa
+          retention-days: 30

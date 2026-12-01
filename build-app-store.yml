@@ -1,0 +1,108 @@
+name: Build signed CamLink Pro App Store archive
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: A new numeric build number for this app version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  app-store:
+    runs-on: macos-26
+    environment: app-store
+    env:
+      BUILD_NUMBER: ${{ inputs.build_number }}
+      APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
+      APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+      PRIVACY_POLICY_URL: ${{ vars.PRIVACY_POLICY_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate release configuration
+        run: |
+          set -euo pipefail
+          [[ "${BUILD_NUMBER}" =~ ^[1-9][0-9]*$ ]]
+          [[ "${APPLE_TEAM_ID}" =~ ^[A-Z0-9]{10}$ ]]
+          [[ "${APP_BUNDLE_ID}" =~ ^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]]
+          [[ "${PRIVACY_POLICY_URL}" == https://* && "${PRIVACY_POLICY_URL}" != *[[:space:]]* ]]
+          curl --fail --silent --show-error --location --max-time 25 --proto '=https' --proto-redir '=https' --output /dev/null "${PRIVACY_POLICY_URL}"
+          xcodebuild -version
+          [[ "$(xcrun --sdk iphoneos --show-sdk-version | cut -d. -f1)" -ge 26 ]]
+      - name: Generate iOS project
+        working-directory: ios-app
+        run: |
+          brew install xcodegen
+          xcodegen generate
+      - name: Sign and export without uploading
+        working-directory: ios-app
+        env:
+          DISTRIBUTION_P12: ${{ secrets.DISTRIBUTION_P12_BASE64 }}
+          DISTRIBUTION_PASSWORD: ${{ secrets.DISTRIBUTION_P12_PASSWORD }}
+          PROFILE: ${{ secrets.APP_STORE_PROFILE_BASE64 }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d "${RUNNER_TEMP}/camlink-sign.XXXXXX")"
+          profile_path=""
+          cleanup() {
+            security delete-keychain "$tmp/sign.keychain-db" >/dev/null 2>&1 || true
+            if [[ -n "$profile_path" ]]; then rm -f "$profile_path"; fi
+            rm -f "$tmp/cert.p12" "$tmp/profile.mobileprovision" "$tmp/profile.plist" "$tmp/export.plist"
+            rmdir "$tmp"
+          }
+          trap cleanup EXIT
+          [[ -n "${DISTRIBUTION_P12}" && -n "${PROFILE}" ]]
+          printf '%s' "${DISTRIBUTION_P12}" | base64 -D > "$tmp/cert.p12"
+          printf '%s' "${PROFILE}" | base64 -D > "$tmp/profile.mobileprovision"
+          security cms -D -i "$tmp/profile.mobileprovision" > "$tmp/profile.plist"
+          plist=/usr/libexec/PlistBuddy
+          uuid="$("$plist" -c 'Print :UUID' "$tmp/profile.plist")"
+          profile_name="$("$plist" -c 'Print :Name' "$tmp/profile.plist")"
+          app_id="$("$plist" -c 'Print :Entitlements:application-identifier' "$tmp/profile.plist")"
+          [[ "$app_id" == "${APPLE_TEAM_ID}.${APP_BUNDLE_ID}" ]]
+          for directory in "$HOME/Library/MobileDevice/Provisioning Profiles" "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$directory"
+          done
+          profile_path="$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/$uuid.mobileprovision"
+          cp "$tmp/profile.mobileprovision" "$profile_path"
+          keychain_password="$(openssl rand -hex 24)"
+          security create-keychain -p "$keychain_password" "$tmp/sign.keychain-db"
+          security set-keychain-settings -lut 21600 "$tmp/sign.keychain-db"
+          security unlock-keychain -p "$keychain_password" "$tmp/sign.keychain-db"
+          security import "$tmp/cert.p12" -P "${DISTRIBUTION_PASSWORD}" -A -t cert -f pkcs12 -k "$tmp/sign.keychain-db"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$keychain_password" "$tmp/sign.keychain-db"
+          security list-keychains -d user -s "$tmp/sign.keychain-db"
+          xcodebuild -project CamLinkPro.xcodeproj -scheme CamLinkPro -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/CamLinkPro.xcarchive" \
+            CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY='Apple Distribution' \
+            DEVELOPMENT_TEAM="${APPLE_TEAM_ID}" PRODUCT_BUNDLE_IDENTIFIER="${APP_BUNDLE_ID}" \
+            PROVISIONING_PROFILE_SPECIFIER="$profile_name" CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
+            CAMLINK_PRIVACY_POLICY_URL="${PRIVACY_POLICY_URL}" archive
+          app="$RUNNER_TEMP/CamLinkPro.xcarchive/Products/Applications/CamLinkPro.app"
+          test -f "$app/PrivacyInfo.xcprivacy"
+          test "$("$plist" -c 'Print :CamLinkPrivacyPolicyURL' "$app/Info.plist")" = "${PRIVACY_POLICY_URL}"
+          codesign --verify --deep --strict "$app"
+          python3 - "$tmp/export.plist" "$profile_name" <<'PY'
+          import os, plistlib, sys
+          with open(sys.argv[1], "wb") as output:
+              plistlib.dump({
+                  "method": "app-store-connect",
+                  "destination": "export",
+                  "signingStyle": "manual",
+                  "signingCertificate": "Apple Distribution",
+                  "teamID": os.environ["APPLE_TEAM_ID"],
+                  "provisioningProfiles": {os.environ["APP_BUNDLE_ID"]: sys.argv[2]},
+                  "manageAppVersionAndBuildNumber": False,
+              }, output)
+          PY
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/CamLinkPro.xcarchive" \
+            -exportPath "$RUNNER_TEMP/camlink-export" -exportOptionsPlist "$tmp/export.plist"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CamLinkPro-AppStore-IPA
+          path: ${{ runner.temp }}/camlink-export/*.ipa
+          if-no-files-found: error
+          retention-days: 14
