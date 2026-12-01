@@ -11,13 +11,16 @@ targets:
     sources:
       - path: CamLinkPro/Sources
       - path: CamLinkPro/Assets.xcassets
+      - path: CamLinkPro/PrivacyInfo.xcprivacy
+        buildPhase: resources
     settings:
       base:
         INFOPLIST_FILE: CamLinkPro/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.camlinkpro.ios
-        MARKETING_VERSION: "1.0.1"
-        CURRENT_PROJECT_VERSION: "2"
-        SWIFT_VERSION: "5.9"
+        MARKETING_VERSION: "1.1.0"
+        CURRENT_PROJECT_VERSION: "3"
+        SWIFT_VERSION: "5.0"
+        CAMLINK_PRIVACY_POLICY_URL: ""
         TARGETED_DEVICE_FAMILY: "1,2"
         CODE_SIGN_STYLE: Manual
         GENERATE_INFOPLIST_FILE: NO

@@ -9,13 +9,13 @@ targets:
     platform: iOS
     deploymentTarget: "16.0"
     sources:
-      - path: CamLinkPro/Sources
-      - path: CamLinkPro/Assets.xcassets
-      - path: CamLinkPro/PrivacyInfo.xcprivacy
+      - path: ios-app/CamLinkPro/Sources
+      - path: ios-app/CamLinkPro/Assets.xcassets
+      - path: ios-app/CamLinkPro/PrivacyInfo.xcprivacy
         buildPhase: resources
     settings:
       base:
-        INFOPLIST_FILE: CamLinkPro/Info.plist
+        INFOPLIST_FILE: ios-app/CamLinkPro/Info.plist
         PRODUCT_BUNDLE_IDENTIFIER: com.camlinkpro.ios
         MARKETING_VERSION: "1.1.0"
         CURRENT_PROJECT_VERSION: "3"

@@ -17,13 +17,15 @@
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.1</string>
+  <string>$(MARKETING_VERSION)</string>
   <key>CFBundleVersion</key>
-  <string>2</string>
+  <string>$(CURRENT_PROJECT_VERSION)</string>
+  <key>CamLinkPrivacyPolicyURL</key>
+  <string>$(CAMLINK_PRIVACY_POLICY_URL)</string>
   <key>NSCameraUsageDescription</key>
-  <string>يحتاج CamLink Pro للوصول إلى جميع كاميرات الآيفون لتحويلها إلى كاميرا ويب عالية الدقة للابتوب.</string>
+  <string>يستخدم CamLink Pro الكاميرا للمعاينة ومسح رمز الاقتران، ولمشاركة الفيديو مباشرةً مع اللابتوب عندما تختار المشاركة.</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>يحتاج CamLink Pro للوصول إلى المايكروفون لنقل الصوت للابتوب.</string>
+  <string>يرسل CamLink Pro صوت الميكروفون مباشرةً إلى اللابتوب المتصل عند تشغيل إرسال الصوت على الآيفون.</string>
   <key>NSLocalNetworkUsageDescription</key>
   <string>يحتاج CamLink Pro للاتصال بلابتوب الويندوز عبر شبكة Wi-Fi المحلية.</string>
   <key>LSRequiresIPhoneOS</key>
@@ -33,6 +35,13 @@
   <key>UISupportedInterfaceOrientations</key>
   <array>
     <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationLandscapeLeft</string>
+    <string>UIInterfaceOrientationLandscapeRight</string>
+  </array>
+  <key>UISupportedInterfaceOrientations~ipad</key>
+  <array>
+    <string>UIInterfaceOrientationPortrait</string>
+    <string>UIInterfaceOrientationPortraitUpsideDown</string>
     <string>UIInterfaceOrientationLandscapeLeft</string>
     <string>UIInterfaceOrientationLandscapeRight</string>
   </array>

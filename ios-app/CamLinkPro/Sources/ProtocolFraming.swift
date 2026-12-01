@@ -1,7 +1,7 @@
 import Foundation
 
 enum CamLinkVersion {
-    static let current = "1.0.1"
+    static let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""
 }
 
 enum CamLinkFrameType: UInt8 {
@@ -36,6 +36,11 @@ struct CamLinkProtocol {
 
 final class CamLinkFrameParser {
     private var buffer = Data()
+    private let maxPayloadSize: Int
+
+    init(maxPayloadSize: Int = CamLinkProtocol.maxFrameSize) {
+        self.maxPayloadSize = maxPayloadSize
+    }
 
     func push(_ chunk: Data, onFrame: (CamLinkFrameType, Data, UInt32) -> Void) {
         buffer.append(chunk)
@@ -49,7 +54,7 @@ final class CamLinkFrameParser {
                 ptr.loadUnaligned(fromByteOffset: 5, as: UInt32.self).bigEndian
             }
 
-            guard Int(length) <= CamLinkProtocol.maxFrameSize else {
+            guard Int(length) <= maxPayloadSize else {
                 buffer.removeAll()
                 return
             }

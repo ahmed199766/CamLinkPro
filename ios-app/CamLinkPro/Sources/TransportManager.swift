@@ -1,217 +1,293 @@
+import Combine
+import CryptoKit
 import Foundation
 import Network
+import Security
 
-/// Bulletproof Dual Transport Manager for CamLink Pro iOS:
-/// 1. USB Mode: NWListener on local port 8844 (Windows usbmuxd connects over Lightning/USB-C).
-/// 2. Wi-Fi Mode: NWConnection TCP client to Windows laptop's IP:8844.
-/// Fixes connection-cancel race conditions and uses proper backpressure so frames never stall.
+struct StudioPairing: Decodable {
+    let app: String
+    let version: Int
+    let host: String
+    let tcpPort: UInt16
+    let fingerprint: String
+    let token: String
+
+    var isValid: Bool {
+        app == "CamLinkPro" && version == 2 && tcpPort > 0 &&
+        !host.isEmpty && host.utf8.count <= 253 &&
+        host.utf8.allSatisfy { ($0 >= 48 && $0 <= 57) || ($0 >= 65 && $0 <= 90) || ($0 >= 97 && $0 <= 122) || [45, 46, 58].contains($0) } &&
+        Self.isHex(fingerprint, length: 64) && Self.isHex(token, length: 48)
+    }
+
+    private static func isHex(_ text: String, length: Int) -> Bool {
+        text.utf8.count == length && text.utf8.allSatisfy {
+            ($0 >= 48 && $0 <= 57) || ($0 >= 97 && $0 <= 102)
+        }
+    }
+}
+
 final class TransportManager: ObservableObject {
-    @Published var connectionState: String = "بانتظار الاتصال (USB / Wi-Fi)"
-    @Published var isConnected: Bool = false
-    @Published var transportMode: String = "Idle"
-    @Published var txFps: Int = 0
-    @Published var savedHost: String = UserDefaults.standard.string(forKey: "camlink_host") ?? "192.168.1.10"
-    @Published var savedPort: UInt16 = UInt16(UserDefaults.standard.integer(forKey: "camlink_port") == 0 ? 8844 : UserDefaults.standard.integer(forKey: "camlink_port"))
+    @Published private(set) var connectionState = "المشاركة متوقفة"
+    @Published private(set) var isConnected = false
+    @Published private(set) var txFps = 0
 
     var onCommand: (([String: Any]) -> Void)?
     var onClientReady: (() -> Void)?
 
-    private let queue = DispatchQueue(label: "com.camlinkpro.transport", qos: .userInteractive)
+    private let queue = DispatchQueue(label: "com.camlinkpro.transport", qos: .userInitiated)
+    private let mediaLock = NSLock()
+    private var mediaEpoch: UInt64 = 0
+    private var mediaReady = false
+    private var videoBusy = false
+    private var audioAllowed = false
+    private var audioPending = 0
+
     private var usbListener: NWListener?
     private var activeConnection: NWConnection?
     private var connectionReady = false
-    private var inFlightVideoSends = 0
     private var sentFramesThisSec = 0
-    private var lastStatTime = CFAbsoluteTimeGetCurrent()
-    private let parser = CamLinkFrameParser()
+    private var lastStatTime = DispatchTime.now()
+    private let parser = CamLinkFrameParser(maxPayloadSize: 64 * 1024)
+
+    var canEncodeVideo: Bool {
+        mediaLock.lock()
+        defer { mediaLock.unlock() }
+        return mediaReady && !videoBusy
+    }
+
+    var canSendAudio: Bool {
+        mediaLock.lock()
+        defer { mediaLock.unlock() }
+        return mediaReady && audioAllowed && audioPending < 2
+    }
+
+    func setAudioAllowed(_ allowed: Bool) {
+        mediaLock.lock()
+        audioAllowed = allowed
+        mediaLock.unlock()
+    }
+
+    private func setMediaReady(_ ready: Bool) {
+        mediaLock.lock()
+        mediaEpoch &+= 1
+        mediaReady = ready
+        videoBusy = false
+        audioPending = 0
+        mediaLock.unlock()
+    }
 
     func startUsbListener(port: UInt16 = 8844) {
         queue.async { [weak self] in
             guard let self = self else { return }
-            if let existing = self.usbListener, existing.state == .ready {
+            self.stopLocked()
+            self.publish(false, "بانتظار لابتوب USB")
+            let params = Self.parameters()
+            guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+            // The USB tunnel reaches the phone's loopback. Never listen on the Wi-Fi interface.
+            params.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: nwPort)
+            guard let listener = try? NWListener(using: params) else {
+                self.publish(false, "تعذّر تشغيل اتصال USB")
                 return
             }
-            self.usbListener?.cancel()
-
-            let params = NWParameters.tcp
-            if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-                tcp.noDelay = true
+            self.usbListener = listener
+            listener.newConnectionHandler = { [weak self, weak listener] conn in
+                guard let self = self, let listener = listener, self.usbListener === listener,
+                      self.activeConnection == nil else {
+                    conn.cancel()
+                    return
+                }
+                self.attach(conn, pairing: nil)
             }
-
-            guard let nwPort = NWEndpoint.Port(rawValue: port),
-                  let listener = try? NWListener(using: params, on: nwPort) else { return }
-
-            listener.stateUpdateHandler = { [weak self] state in
-                if case .failed(_) = state {
-                    self?.queue.asyncAfter(deadline: .now() + 1.0) {
-                        self?.startUsbListener(port: port)
-                    }
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self = self, let listener = listener, self.usbListener === listener else { return }
+                if case .failed = state {
+                    self.stopLocked()
+                    self.publish(false, "تعذّر تشغيل اتصال USB. أوقف المشاركة وحاول مجدداً.")
                 }
             }
-
-            listener.newConnectionHandler = { [weak self] newConn in
-                self?.attachConnectionLocked(newConn, modeLabel: "USB Cable")
-            }
-
             listener.start(queue: self.queue)
-            self.usbListener = listener
         }
     }
 
-    func connectWiFi(host: String, port: UInt16 = 8844) {
-        UserDefaults.standard.set(host, forKey: "camlink_host")
-        UserDefaults.standard.set(Int(port), forKey: "camlink_port")
-        DispatchQueue.main.async {
-            self.savedHost = host
-            self.savedPort = port
-            self.connectionState = "جاري الاتصال بـ \(host)..."
-        }
-
+    func connectWiFi(_ pairing: StudioPairing) {
+        guard pairing.isValid else { return }
         queue.async { [weak self] in
-            guard let self = self else { return }
-            let params = NWParameters.tcp
-            if let tcp = params.defaultProtocolStack.transportProtocol as? NWProtocolTCP.Options {
-                tcp.noDelay = true
-            }
-            guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
-            let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
-            self.attachConnectionLocked(conn, modeLabel: "Wi-Fi (\(host))")
+            guard let self = self, let port = NWEndpoint.Port(rawValue: pairing.tcpPort) else { return }
+            self.stopLocked()
+            self.publish(false, "جاري الاقتران عبر Wi-Fi")
+            let tls = NWProtocolTLS.Options()
+            let options = tls.securityProtocolOptions
+            sec_protocol_options_set_min_tls_protocol_version(options, .TLSv12)
+            sec_protocol_options_set_verify_block(options, { _, trust, complete in
+                let reference = sec_trust_copy_ref(trust).takeRetainedValue()
+                guard let certificate = (SecTrustCopyCertificateChain(reference) as? [SecCertificate])?.first else {
+                    complete(false)
+                    return
+                }
+                let hash = SHA256.hash(data: SecCertificateCopyData(certificate) as Data)
+                complete(hash.map { String(format: "%02x", $0) }.joined() == pairing.fingerprint)
+            }, self.queue)
+            let connection = NWConnection(host: NWEndpoint.Host(pairing.host), port: port, using: Self.parameters(tls))
+            self.attach(connection, pairing: pairing)
         }
     }
 
     func disconnect() {
+        setMediaReady(false)
+        setAudioAllowed(false)
         queue.async { [weak self] in
-            guard let self = self else { return }
-            let old = self.activeConnection
-            self.activeConnection = nil
-            self.connectionReady = false
-            self.inFlightVideoSends = 0
-            old?.cancel()
-            self.parser.reset()
-            DispatchQueue.main.async {
-                self.isConnected = false
-                self.txFps = 0
-                self.transportMode = "Idle"
-                self.connectionState = "بانتظار الاتصال (USB / Wi-Fi)"
-            }
+            self?.stopLocked()
+            self?.publish(false, "المشاركة متوقفة")
         }
     }
 
-    private func attachConnectionLocked(_ conn: NWConnection, modeLabel: String) {
+    private static func parameters(_ tls: NWProtocolTLS.Options? = nil) -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        return NWParameters(tls: tls, tcp: tcp)
+    }
+
+    private func stopLocked() {
+        usbListener?.cancel()
+        usbListener = nil
+        closeConnection()
+    }
+
+    private func closeConnection() {
         let old = activeConnection
-        activeConnection = conn
-        connectionReady = false
-        inFlightVideoSends = 0
-        parser.reset()
+        activeConnection = nil
         old?.cancel()
+        connectionReady = false
+        setMediaReady(false)
+        parser.reset()
+    }
 
-        conn.stateUpdateHandler = { [weak self] state in
-            guard let self = self else { return }
-            // CRITICAL: Ignore state events from old cancelled connections!
-            guard self.activeConnection === conn else { return }
+    private func publish(_ connected: Bool, _ message: String) {
+        DispatchQueue.main.async {
+            self.isConnected = connected
+            self.connectionState = message
+            if !connected { self.txFps = 0 }
+        }
+    }
 
+    private func attach(_ conn: NWConnection, pairing: StudioPairing?) {
+        activeConnection = conn
+        conn.stateUpdateHandler = { [weak self, weak conn] state in
+            guard let self = self, let conn = conn, self.activeConnection === conn else { return }
             switch state {
             case .ready:
-                self.connectionReady = true
-                self.inFlightVideoSends = 0
-                DispatchQueue.main.async {
-                    self.isConnected = true
-                    self.transportMode = modeLabel
-                    self.connectionState = "متصل عبر \(modeLabel) ✓"
+                if let pairing = pairing, let packet = CamLinkProtocol.encodeControl(["type": "pair", "token": pairing.token]) {
+                    conn.send(content: packet, completion: .contentProcessed { _ in })
+                } else {
+                    self.markReady("USB")
                 }
-                self.onClientReady?()
                 self.receiveLoop(conn)
-            case .failed(let err):
-                self.connectionReady = false
-                DispatchQueue.main.async {
-                    self.isConnected = false
-                    self.txFps = 0
-                    self.connectionState = "انقطع الاتصال: \(err.localizedDescription)"
+            case .waiting:
+                if conn.currentPath?.unsatisfiedReason == .localNetworkDenied {
+                    self.publish(false, "فعّل إذن الشبكة المحلية من إعدادات iPhone.")
                 }
-            case .cancelled:
-                self.connectionReady = false
-                DispatchQueue.main.async {
-                    self.isConnected = false
-                    self.txFps = 0
-                    self.connectionState = "بانتظار الاتصال (USB / Wi-Fi)"
-                }
+            case .failed, .cancelled:
+                self.connectionEnded()
             default:
                 break
             }
         }
-
         conn.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 12) { [weak self, weak conn] in
+            guard let self = self, let conn = conn, self.activeConnection === conn, !self.connectionReady else { return }
+            self.connectionEnded()
+        }
+    }
+
+    private func markReady(_ mode: String) {
+        connectionReady = true
+        sentFramesThisSec = 0
+        lastStatTime = .now()
+        setMediaReady(true)
+        publish(true, "بث مباشر عبر \(mode)")
+        DispatchQueue.main.async { [weak self] in self?.onClientReady?() }
+    }
+
+    private func connectionEnded() {
+        closeConnection()
+        publish(false, usbListener == nil ? "انقطع الاتصال. امسح رمز Wi-Fi الحالي وحاول مجدداً." : "بانتظار لابتوب USB")
     }
 
     private func receiveLoop(_ conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, error in
-            guard let self = self, self.activeConnection === conn else { return }
-            if let data = data, !data.isEmpty {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self, weak conn] data, _, isComplete, error in
+            guard let self = self, let conn = conn, self.activeConnection === conn else { return }
+            if let data = data {
                 self.parser.push(data) { type, payload, _ in
-                    if type == .control {
-                        if let json = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
-                            self.onCommand?(json)
+                    if type == .control,
+                       let message = try? JSONSerialization.jsonObject(with: payload) as? [String: Any] {
+                        if !self.connectionReady && message["type"] as? String == "pair-accepted" {
+                            self.markReady("Wi-Fi")
+                        } else if self.connectionReady {
+                            DispatchQueue.main.async { [weak self] in self?.onCommand?(message) }
                         }
-                    } else if type == .heartbeat {
-                        self.sendControlRaw(CamLinkProtocol.encode(type: .heartbeat, payload: payload))
+                    } else if type == .heartbeat && self.connectionReady && payload.count == 8 {
+                        conn.send(content: CamLinkProtocol.encode(type: .heartbeat, payload: payload), completion: .contentProcessed { _ in })
                     }
                 }
             }
-            if error == nil && !isComplete && self.activeConnection === conn {
+            if error == nil && !isComplete {
                 self.receiveLoop(conn)
+            } else {
+                self.connectionEnded()
             }
         }
     }
 
     func sendControl(_ dict: [String: Any]) {
-        guard let pkt = CamLinkProtocol.encodeControl(dict) else { return }
-        sendControlRaw(pkt)
-    }
-
-    func sendVideoJPEG(_ jpeg: Data) {
-        sendVideoFrame(type: .videoJPEG, payload: jpeg)
-    }
-
-    func sendVideoH264(_ h264: Data) {
-        sendVideoFrame(type: .videoH264, payload: h264)
-    }
-
-    func sendAudioPCM(_ pcm: Data) {
-        let pkt = CamLinkProtocol.encode(type: .audioPCM, payload: pcm)
+        guard let packet = CamLinkProtocol.encodeControl(dict) else { return }
         queue.async { [weak self] in
-            guard let self = self, self.connectionReady, let conn = self.activeConnection else { return }
-            if self.inFlightVideoSends > 6 { return }
-            conn.send(content: pkt, completion: .idempotent)
+            guard let self = self, self.connectionReady else { return }
+            self.activeConnection?.send(content: packet, completion: .contentProcessed { _ in })
         }
     }
 
-    private func sendVideoFrame(type: CamLinkFrameType, payload: Data) {
-        queue.async { [weak self] in
-            guard let self = self, self.connectionReady, let conn = self.activeConnection else { return }
-            // Drop frame if TCP queue already has 3 in-flight frames to keep zero lag!
-            if self.inFlightVideoSends >= 3 { return }
+    func sendVideoJPEG(_ jpeg: Data) { sendMedia(.videoJPEG, jpeg, video: true) }
+    func sendAudioPCM(_ pcm: Data) { sendMedia(.audioPCM, pcm, video: false) }
 
-            self.inFlightVideoSends += 1
-            let pkt = CamLinkProtocol.encode(type: type, payload: payload)
-            conn.send(content: pkt, completion: .contentProcessed { [weak self] _ in
-                guard let self = self else { return }
-                self.inFlightVideoSends = max(0, self.inFlightVideoSends - 1)
+    private func sendMedia(_ type: CamLinkFrameType, _ payload: Data, video: Bool) {
+        mediaLock.lock()
+        guard mediaReady && (video ? !videoBusy : audioAllowed && audioPending < 2) else {
+            mediaLock.unlock()
+            return
+        }
+        let epoch = mediaEpoch
+        if video { videoBusy = true } else { audioPending += 1 }
+        mediaLock.unlock()
+
+        queue.async { [weak self] in
+            guard let self = self, let conn = self.activeConnection else { return }
+            self.mediaLock.lock()
+            let allowed = self.mediaReady && self.mediaEpoch == epoch && (video || self.audioAllowed)
+            self.mediaLock.unlock()
+            guard allowed else {
+                self.finishMedia(epoch, video: video)
+                return
+            }
+            conn.send(content: CamLinkProtocol.encode(type: type, payload: payload), completion: .contentProcessed { [weak self, weak conn] error in
+                guard let self = self, let conn = conn, self.activeConnection === conn else { return }
+                self.finishMedia(epoch, video: video)
+                guard video, error == nil else { return }
                 self.sentFramesThisSec += 1
-                let now = CFAbsoluteTimeGetCurrent()
-                if now - self.lastStatTime >= 1.0 {
-                    let fpsVal = self.sentFramesThisSec
+                let now = DispatchTime.now()
+                if now.uptimeNanoseconds - self.lastStatTime.uptimeNanoseconds >= 1_000_000_000 {
+                    let fps = self.sentFramesThisSec
                     self.sentFramesThisSec = 0
                     self.lastStatTime = now
-                    DispatchQueue.main.async { self.txFps = fpsVal }
+                    DispatchQueue.main.async { self.txFps = fps }
                 }
             })
         }
     }
 
-    private func sendControlRaw(_ data: Data) {
-        queue.async { [weak self] in
-            guard let self = self, self.connectionReady, let conn = self.activeConnection else { return }
-            conn.send(content: data, completion: .idempotent)
-        }
+    private func finishMedia(_ epoch: UInt64, video: Bool) {
+        mediaLock.lock()
+        defer { mediaLock.unlock() }
+        guard mediaEpoch == epoch else { return }
+        if video { videoBusy = false } else { audioPending -= 1 }
     }
 }

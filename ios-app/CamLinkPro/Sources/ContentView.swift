@@ -3,19 +3,51 @@ import AVFoundation
 
 struct CameraPreviewLayerView: UIViewRepresentable {
     let session: AVCaptureSession
+    let orientation: AVCaptureVideoOrientation
+    let onOrientationChanged: (AVCaptureVideoOrientation) -> Void
 
     func makeUIView(context: Context) -> PreviewUIView {
         let view = PreviewUIView()
         view.previewLayer.session = session
-        view.previewLayer.videoGravity = .resizeAspectFill
+        view.previewLayer.videoGravity = .resizeAspect
+        view.onOrientationChanged = onOrientationChanged
         return view
     }
 
-    func updateUIView(_ uiView: PreviewUIView, context: Context) {}
+    func updateUIView(_ uiView: PreviewUIView, context: Context) {
+        uiView.onOrientationChanged = onOrientationChanged
+        uiView.applyOrientation(orientation)
+    }
 
     final class PreviewUIView: UIView {
         override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var previewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+        var onOrientationChanged: ((AVCaptureVideoOrientation) -> Void)?
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            let orientation: AVCaptureVideoOrientation
+            switch window?.windowScene?.interfaceOrientation {
+            case .portrait: orientation = .portrait
+            case .portraitUpsideDown: orientation = .portraitUpsideDown
+            case .landscapeLeft: orientation = .landscapeLeft
+            case .landscapeRight: orientation = .landscapeRight
+            default: return
+            }
+            applyOrientation(orientation)
+            DispatchQueue.main.async { [weak self] in self?.onOrientationChanged?(orientation) }
+        }
+
+        func applyOrientation(_ orientation: AVCaptureVideoOrientation) {
+            guard let connection = previewLayer.connection else { return }
+            if connection.isVideoOrientationSupported {
+                connection.videoOrientation = orientation
+            }
+            if connection.isVideoMirroringSupported {
+                connection.automaticallyAdjustsVideoMirroring = false
+                connection.isVideoMirrored = false
+            }
+        }
     }
 }
 
@@ -27,20 +59,33 @@ struct ContentView: View {
     @State private var showConnectSheet = false
     @State private var showQRScanner = false
     @State private var isDimmed = false
-    @State private var hostInput = ""
-    @State private var portInput = "8844"
+    @State private var sharing = false
+    @State private var showPrivacy = false
 
     var body: some View {
         ZStack {
-            CameraPreviewLayerView(session: camera.session)
-                .ignoresSafeArea()
+            Color.black.ignoresSafeArea()
+            if camera.previewEnabled {
+                CameraPreviewLayerView(session: camera.session, orientation: camera.orientation, onOrientationChanged: camera.updateOrientation)
+                    .ignoresSafeArea()
+            } else {
+                VStack(spacing: 12) {
+                    Text("CamLink Pro").font(.title.bold())
+                    Text("عاين الكاميرا على الآيفون أولاً. مشاركة الفيديو أو الميكروفون تحتاج اختيارك.")
+                        .multilineTextAlignment(.center)
+                    Button("فتح معاينة الكاميرا") { camera.startSession() }
+                        .buttonStyle(.borderedProminent)
+                    Button("سياسة الخصوصية") { showPrivacy = true }
+                }
+                .padding()
+            }
 
-            // Top HUD
+            if camera.previewEnabled {
             VStack {
                 HStack(spacing: 10) {
                     HStack(spacing: 6) {
                         Circle()
-                            .fill(transport.isConnected ? Color.green : Color.orange)
+                            .fill(transport.isConnected ? Color.red : Color.orange)
                             .frame(width: 9, height: 9)
                         Text(transport.connectionState)
                             .font(.caption.bold())
@@ -74,6 +119,8 @@ struct ContentView: View {
                             .padding(9)
                             .background(.ultraThinMaterial, in: Circle())
                     }
+                    .accessibilityLabel("تعتيم الشاشة")
+                    .disabled(!transport.isConnected)
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 8)
@@ -82,6 +129,17 @@ struct ContentView: View {
 
                 // Bottom Pro Controls
                 VStack(spacing: 12) {
+                    if sharing {
+                        Button("إيقاف المشاركة", role: .destructive) { stopSharing() }
+                            .buttonStyle(.borderedProminent)
+                            .tint(.red)
+                    } else {
+                        Button("مشاركة الفيديو عبر USB") {
+                            sharing = true
+                            transport.startUsbListener()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                     // All Physical Lenses Switcher
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
@@ -109,8 +167,10 @@ struct ContentView: View {
                     // Action Row
                     HStack(spacing: 10) {
                         Button {
-                            camera.stopSession()
-                            showQRScanner = true
+                            stopSharing()
+                            camera.stopSession {
+                                if UIApplication.shared.applicationState == .active { showQRScanner = true }
+                            }
                         } label: {
                             Label("مسح QR", systemImage: "qrcode.viewfinder")
                                 .font(.caption.bold())
@@ -121,11 +181,9 @@ struct ContentView: View {
                         }
 
                         Button {
-                            hostInput = transport.savedHost
-                            portInput = String(transport.savedPort)
                             showConnectSheet = true
                         } label: {
-                            Label("Wi-Fi / دقة", systemImage: "slider.horizontal.3")
+                            Label("الإعدادات", systemImage: "slider.horizontal.3")
                                 .font(.caption.bold())
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 11)
@@ -134,6 +192,7 @@ struct ContentView: View {
                         }
 
                         Button {
+                            if !camera.micMuted { transport.setAudioAllowed(false) }
                             camera.setMicMuted(!camera.micMuted)
                         } label: {
                             Image(systemName: camera.micMuted ? "mic.slash.fill" : "mic.fill")
@@ -141,6 +200,8 @@ struct ContentView: View {
                                 .background(camera.micMuted ? Color.red : Color.black.opacity(0.6), in: Circle())
                                 .foregroundColor(.white)
                         }
+                        .accessibilityLabel(camera.micMuted ? "تشغيل إرسال الميكروفون" : "إيقاف إرسال الميكروفون")
+                        .disabled(!transport.isConnected)
 
                         Button {
                             camera.setTorch(!camera.torchEnabled)
@@ -150,10 +211,12 @@ struct ContentView: View {
                                 .background(camera.torchEnabled ? Color.yellow : Color.black.opacity(0.6), in: Circle())
                                 .foregroundColor(camera.torchEnabled ? .black : .white)
                         }
+                        .accessibilityLabel(camera.torchEnabled ? "إطفاء المصباح" : "تشغيل المصباح")
                     }
                     .padding(.horizontal, 14)
                 }
                 .padding(.bottom, 16)
+            }
             }
 
             // OLED Battery Saver Overlay
@@ -162,8 +225,8 @@ struct ContentView: View {
                     .ignoresSafeArea()
                     .overlay(
                         VStack(spacing: 8) {
-                            Text("● البث مستمر للابتوب")
-                                .foregroundColor(.gray.opacity(0.45))
+                            Text(camera.micMuted ? "● بث فيديو مباشر" : "● بث فيديو وصوت مباشر")
+                                .foregroundColor(.red)
                                 .font(.footnote.bold())
                             Text("اضغط في أي مكان لإضاءة الشاشة")
                                 .foregroundColor(.gray.opacity(0.3))
@@ -174,45 +237,57 @@ struct ContentView: View {
             }
         }
         .onChange(of: scenePhase) { phase in
-            if phase == .active {
-                transport.startUsbListener(port: 8844)
-                camera.startSession()
+            if phase == .background {
+                stopSharing()
+                showQRScanner = false
+                camera.stopSession()
             }
         }
         .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
             wireCallbacks()
-            transport.startUsbListener(port: 8844)
-            camera.startSession()
         }
         .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
+            stopSharing()
             camera.stopSession()
         }
-        .sheet(isPresented: $showQRScanner, onDismiss: {
-            camera.startSession()
-        }) {
-            QRScannerView { host, port in
-                transport.connectWiFi(host: host, port: port)
+        .onChange(of: camera.micMuted) { muted in
+            transport.setAudioAllowed(!muted && sharing && transport.isConnected)
+        }
+        .onChange(of: transport.isConnected) { connected in
+            UIApplication.shared.isIdleTimerDisabled = connected && sharing
+            if !connected {
+                transport.setAudioAllowed(false)
+                camera.setMicMuted(true)
+                isDimmed = false
             }
         }
+        .alert("CamLink Pro", isPresented: Binding(
+            get: { camera.permissionMessage != nil },
+            set: { if !$0 { camera.permissionMessage = nil } }
+        )) {
+            Button("فتح إعدادات iPhone") {
+                if let url = URL(string: UIApplication.openSettingsURLString) {
+                    UIApplication.shared.open(url)
+                }
+            }
+            Button("إلغاء", role: .cancel) {}
+        } message: {
+            Text(camera.permissionMessage ?? "")
+        }
+        .sheet(isPresented: $showQRScanner, onDismiss: {
+            if scenePhase == .active { camera.startSession() }
+        }) {
+            QRPairingSheet { pairing in
+                sharing = true
+                transport.connectWiFi(pairing)
+            }
+        }
+        .sheet(isPresented: $showPrivacy) { PrivacyPolicyView() }
         .sheet(isPresented: $showConnectSheet) {
             NavigationStack {
                 Form {
                     Section("الاتصال عبر Wi-Fi باللابتوب") {
-                        TextField("IP اللابتوب (مثال 192.168.1.5)", text: $hostInput)
-                            .keyboardType(.decimalPad)
-                        TextField("المنفذ (8844)", text: $portInput)
-                            .keyboardType(.numberPad)
-                        Button("اتصال عبر Wi-Fi") {
-                            transport.connectWiFi(host: hostInput.trimmingCharacters(in: .whitespaces), port: UInt16(portInput) ?? 8844)
-                            showConnectSheet = false
-                        }
-                        if transport.isConnected {
-                            Button("قطع الاتصال", role: .destructive) {
-                                transport.disconnect()
-                            }
-                        }
+                        Text("امسح رمز CamLink Pro المعروض على اللابتوب. بعد ما تتأكد من عنوانه وتوافق، يبدأ بث الفيديو عبر اتصال مشفّر.")
                     }
 
                     Section("دقة البث ومعدل الإطارات") {
@@ -232,9 +307,17 @@ struct ContentView: View {
                     }
 
                     Section("كابل USB") {
-                        Text("التطبيق جاهز تلقائياً للاتصال بكابل USB على المنفذ 8844. فقط صل الآيفون باللابتوب واضغط اتصال USB في تطبيق الويندوز.")
+                        Text("وصّل الآيفون بلابتوب تثق به واضغط «مشاركة الفيديو عبر USB» على الآيفون. يبقى الميكروفون مطفياً إلى أن تشغّله.")
                             .font(.footnote)
                             .foregroundColor(.secondary)
+                    }
+                    Section("الخصوصية") {
+                        NavigationLink("سياسة الخصوصية") { PrivacyPolicyContent() }
+                        Button("إغلاق الكاميرا", role: .destructive) {
+                            stopSharing()
+                            camera.stopSession()
+                            showConnectSheet = false
+                        }
                     }
                 }
                 .navigationTitle("إعدادات CamLink Pro")
@@ -247,12 +330,19 @@ struct ContentView: View {
         }
     }
 
+    private func stopSharing() {
+        sharing = false
+        isDimmed = false
+        UIApplication.shared.isIdleTimerDisabled = false
+        transport.disconnect()
+        camera.setMicMuted(true)
+    }
+
     private func wireCallbacks() {
+        camera.shouldEncodeVideo = { [weak transport] in transport?.canEncodeVideo == true }
+        camera.shouldSendAudio = { [weak transport] in transport?.canSendAudio == true }
         camera.onVideoJPEG = { [weak transport] jpeg in
             transport?.sendVideoJPEG(jpeg)
-        }
-        camera.onVideoH264 = { [weak transport] data in
-            transport?.sendVideoH264(data)
         }
         camera.onAudioPCM = { [weak transport] pcm in
             transport?.sendAudioPCM(pcm)
@@ -266,7 +356,7 @@ struct ContentView: View {
                 transport?.sendControl(info)
             }
         }
-        transport.onCommand = { [weak camera] cmd in
+        transport.onCommand = { [weak camera, weak transport] cmd in
             guard let action = cmd["action"] as? String else { return }
             switch action {
             case "forceKeyFrame":
@@ -288,7 +378,11 @@ struct ContentView: View {
             case "autoFocus":
                 camera?.triggerAutoFocus()
             case "setAudio":
-                if let muted = cmd["muted"] as? Bool { camera?.setMicMuted(muted) }
+                // Only the person holding the iPhone can enable its microphone.
+                if cmd["muted"] as? Bool == true {
+                    transport?.setAudioAllowed(false)
+                    camera?.setMicMuted(true)
+                }
             default:
                 break
             }
